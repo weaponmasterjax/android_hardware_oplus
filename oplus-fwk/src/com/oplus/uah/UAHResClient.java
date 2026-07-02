@@ -28,6 +28,14 @@ public class UAHResClient {
         return 0;
     }
 
+    public int acquireRes(UAHResRequest request) {
+        return 0;
+    }
+
+    public int acquireRuleCtrl(UAHRuleCtrlRequest request) {
+        return 0;
+    }
+
     public void ctrlRule(UAHRuleCtrlRequest request) {
         // No-op
     }

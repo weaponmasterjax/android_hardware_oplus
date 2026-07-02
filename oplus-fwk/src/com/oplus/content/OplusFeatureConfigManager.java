@@ -39,6 +39,14 @@ public class OplusFeatureConfigManager {
         return !TextUtils.isEmpty(SystemProperties.get("ro.oplus.version.base"));
     }
 
+    /**
+     * Port stub: stock checks a caller allowlist before serving a feature query
+     * (OplusAppPlatform's AppFeatureProvider gates reads on this). We allow all callers.
+     */
+    public boolean isPermit(String name) {
+        return true;
+    }
+
     public boolean registerFeatureActionObserver(OnFeatureActionObserver observer) {
         if (observer != null) {
             observers.add(observer);
@@ -57,6 +65,9 @@ public class OplusFeatureConfigManager {
 
     public interface OnFeatureActionObserver {
         default void onFeaturesActionUpdate(String action, String actionValue, int featureID) {}
+
+        default void onFeaturesActionUpdate(String action, String actionValue,
+                IOplusFeatureConfigManager.FeatureID featureId) {}
     }
 
     public interface OnFeatureMapObserver {
