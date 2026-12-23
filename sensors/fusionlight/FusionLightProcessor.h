@@ -22,7 +22,15 @@ using ::android::hardware::sensors::V2_1::Event;
 
 class FusionLightProcessor final {
   public:
+    struct FrontCctSample {
+        int64_t timestamp_ns = 0;
+        float lux = 0.0f;
+        float cct = -1.0f;
+        bool cct_valid = false;
+    };
+
     using EmitCallback = std::function<void(Event)>;
+    using CctCallback = std::function<void(const FrontCctSample&)>;
 
     explicit FusionLightProcessor(EmitCallback emit_callback);
     ~FusionLightProcessor();
@@ -31,6 +39,8 @@ class FusionLightProcessor final {
 
     bool initialize(const std::string& profile_sensor_name);
     void setEnabled(bool enabled);
+    void setCctCallback(CctCallback cct_callback);
+    bool hasCctSupport() const;
 
     void process(const Event& event, int32_t fusion_light_handle);
     void completeFlush(Event event);
@@ -39,7 +49,7 @@ class FusionLightProcessor final {
     struct SharedState;
 
     bool initializeLocked();
-    void enqueueReady(Event event);
+    void enqueueReady(Event event, std::optional<FrontCctSample> cct_sample = std::nullopt);
     void processScreenOff(Event event, const Channels& raw_channels, int32_t brightness);
 
     std::shared_ptr<SharedState> state_;

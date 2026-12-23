@@ -30,6 +30,25 @@ using RatioModel = Eigen::Matrix<double, kRatioTermCount, 1>;
 using GreyScale = Eigen::Vector3d;
 // Rows are sensor channels, columns are the R/G/B/W screen views.
 using ViewCalibration = Eigen::Matrix4d;
+// Rows are CIE X/Y/Z components, columns are R/G/B/C sensor channels.
+using CctMatrix = Eigen::Matrix<double, 3, kChannelCount>;
+
+struct CctSegmentRange {
+    double lux_min = 0.0;
+    double lux_max = 0.0;
+    double max_leak_ratio_threshold = 0.0;
+    double leak_ratio_threshold = 0.0;
+};
+
+struct CctPureColorRule {
+    int32_t id = -1;
+    double color_scale_max = 0.0;
+    double grey_scale_delta_threshold = 0.0;
+    double color_scale_ratio_min = 0.0;
+    double color_scale_ratio_max = 0.0;
+    double leak_ratio_min = 0.0;
+    double leak_ratio_max = 0.0;
+};
 
 struct ValueRange {
     double min = 0.0;
@@ -52,6 +71,8 @@ struct CwbConfig {
 struct ViewSegment {
     std::vector<ValueRange> ir_brightness;
     std::array<std::vector<Channels>, kIrBandCount> lux_coefficients;
+    // [0] = LIR, [1] = HIR, indexed by brightness Level.
+    std::array<std::vector<CctMatrix>, 2> cct_coefficients;
     // Indexed by sensor channel, then by R/G/B/W screen view.
     std::array<Channels, kChannelCount> golden;
     std::array<GreyScale, kChannelCount> grey_scale;
@@ -70,6 +91,16 @@ struct FusionConfig {
     bool screen_off_lux_supported = false;
     bool channel_count_policy_supported = false;
     bool fod_linearity_segment_supported = false;
+    bool cct_supported = false;
+
+    double cct_low_lux_limit = 30.0;
+    double cct_high_lux_limit = 700.0;
+    double cct_max_leak_ratio_threshold = 6.0;
+    double cct_leak_ratio_threshold = 10.0;
+    std::vector<CctSegmentRange> cct_segment_ranges;
+    std::vector<std::vector<CctPureColorRule>> cct_segment_pure_color_rules;
+    std::vector<CctPureColorRule> cct_pure_color_rules;
+    std::array<std::vector<CctMatrix>, kIrBandCount> cct_coefficients_v2_1;
 
     CwbConfig cwb;
 

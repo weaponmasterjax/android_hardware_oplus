@@ -5,6 +5,10 @@
 
 #include "FusionLightProcessor.h"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
 #include <android-base/logging.h>
 #include <android-base/properties.h>
 
@@ -29,6 +33,17 @@ struct PendingEvent {
     Channels raw_channels = Channels::Zero();
     int32_t brightness = 0;
     bool dc_mode = false;
+    std::optional<FusionLightProcessor::FrontCctSample> cct_sample;
+};
+
+struct LuxCctResult {
+    double lux = 0.0;
+    std::optional<double> cct;
+};
+
+struct DeliveryItem {
+    Event event;
+    std::optional<FusionLightProcessor::FrontCctSample> cct_sample;
 };
 
 int FindRange(const std::vector<ValueRange>& ranges, double value) {
@@ -208,6 +223,229 @@ std::optional<double> CalculateLux(const FusionConfig& config, const Channels& c
     return std::max(lux, 0.0);
 }
 
+// Ported from stock PJE110_16.0.5.1301(CN01) libsensorserviceextimpl.so:
+// OplusFusionLightNextGen::calculate_cct / calculate_cct_V2_1 (McCamy formula).
+std::optional<double> CalculateCct(const FusionConfig& config, const Channels& compensated,
+                                   double ir_ratio, int32_t brightness, int coeff_level,
+                                   int segment_index) {
+    if (!config.cct_supported || config.ir_thresholds.size() < 2) {
+        return std::nullopt;
+    }
+
+    const std::vector<CctMatrix>* table = nullptr;
+    if (config.screenshot_v2_1_supported) {
+        if (ToFixedPoint(ir_ratio) < ToFixedPoint(config.ir_thresholds[0].max)) {
+            table = &config.cct_coefficients_v2_1[0];
+        } else if (ToFixedPoint(ir_ratio) >= ToFixedPoint(config.ir_thresholds[1].max) &&
+                   !config.cct_coefficients_v2_1[2].empty()) {
+            table = &config.cct_coefficients_v2_1[2];
+        } else {
+            table = &config.cct_coefficients_v2_1[1];
+        }
+    } else {
+        if (segment_index < 0 || segment_index >= static_cast<int>(config.segments.size())) {
+            return std::nullopt;
+        }
+        const auto& segment = config.segments[segment_index];
+        int band = 0;
+        if (brightness == 0 && config.ir_thresholds[0].min >= 0.0) {
+            band = 0;
+        } else if (ToFixedPoint(ir_ratio) <= ToFixedPoint(config.ir_thresholds[0].max)) {
+            band = 0;
+        } else if (ToFixedPoint(ir_ratio) > ToFixedPoint(config.ir_thresholds[1].min)) {
+            band = 1;
+        }
+        table = &segment.cct_coefficients[band];
+    }
+
+    if (table == nullptr || table->empty()) {
+        return std::nullopt;
+    }
+    const int level =
+            (coeff_level >= 0 && coeff_level < static_cast<int>(table->size())) ? coeff_level : 0;
+    const Eigen::Vector3d xyz = (*table)[level] * compensated;
+    const double sum = xyz[0] + xyz[1] + xyz[2];
+    if (!std::isfinite(sum) || ToFixedPoint(sum) <= 0) {
+        return std::nullopt;
+    }
+    const double x = xyz[0] / sum;
+    const double y = xyz[1] / sum;
+    const double denom = y - 0.1858;
+    if (!std::isfinite(x) || !std::isfinite(y) || ToFixedPoint(denom) == 0) {
+        return std::nullopt;
+    }
+    const double n = (x - 0.3320) / denom;
+    if (!std::isfinite(n)) {
+        return std::nullopt;
+    }
+    const double cct = -449.0 * n * n * n + 3525.0 * n * n - 6823.3 * n + 5520.33;
+    if (!std::isfinite(cct) || cct < 1000.0 || cct > 20000.0) {
+        return std::nullopt;
+    }
+    return cct;
+}
+
+// Ported from stock PJE110_16.0.5.1301(CN01) libsensorserviceextimpl.so:
+// OplusFusionLightNextGen::checkWhetherPureColor (returns true when CCT update is reliable).
+bool CheckPureColorReliability(const FusionConfig& config, double lux, double max_leak_ratio,
+                               double leak_ratio, int32_t r, int32_t g, int32_t b) {
+    if (!std::isfinite(lux) || !std::isfinite(max_leak_ratio) || !std::isfinite(leak_ratio)) {
+        return false;
+    }
+
+    int seg_index = -1;
+    double max_leak_threshold = config.cct_max_leak_ratio_threshold;
+    double leak_threshold = config.cct_leak_ratio_threshold;
+    if (!config.cct_segment_ranges.empty()) {
+        seg_index = 0;
+        const int64_t lux_fp = ToFixedPoint(lux);
+        for (int i = 0; i < static_cast<int>(config.cct_segment_ranges.size()); ++i) {
+            const auto& range = config.cct_segment_ranges[i];
+            if (lux_fp >= ToFixedPoint(range.lux_min) && lux_fp <= ToFixedPoint(range.lux_max)) {
+                seg_index = i;
+            }
+        }
+        max_leak_threshold = config.cct_segment_ranges[seg_index].max_leak_ratio_threshold;
+        leak_threshold = config.cct_segment_ranges[seg_index].leak_ratio_threshold;
+    }
+
+    if (ToFixedPoint(max_leak_ratio) < ToFixedPoint(max_leak_threshold) ||
+        ToFixedPoint(leak_ratio) <= ToFixedPoint(leak_threshold)) {
+        return true;
+    }
+
+    const std::vector<CctPureColorRule>* rules = nullptr;
+    if (seg_index >= 0 &&
+        seg_index < static_cast<int>(config.cct_segment_pure_color_rules.size()) &&
+        !config.cct_segment_pure_color_rules[seg_index].empty()) {
+        rules = &config.cct_segment_pure_color_rules[seg_index];
+    } else if (!config.cct_pure_color_rules.empty()) {
+        rules = &config.cct_pure_color_rules;
+    }
+    if (rules == nullptr) {
+        return false;
+    }
+
+    const auto valid_rule = [&](size_t id) -> const CctPureColorRule* {
+        if (id >= rules->size() || (*rules)[id].id < 0) {
+            return nullptr;
+        }
+        return &(*rules)[id];
+    };
+    const auto in_range = [](double value, double lo, double hi) {
+        return value > lo && value < hi;
+    };
+
+    const int32_t diff_rg = std::abs(r - g);
+    const int32_t diff_rb = std::abs(r - b);
+    const int32_t diff_gb = std::abs(g - b);
+
+    // 0: GREY_SCREEN
+    if (const auto* rule = valid_rule(0)) {
+        if (rule->grey_scale_delta_threshold > diff_rg &&
+            rule->grey_scale_delta_threshold > diff_rb &&
+            rule->grey_scale_delta_threshold > diff_gb &&
+            in_range(leak_ratio, rule->leak_ratio_min, rule->leak_ratio_max)) {
+            return true;
+        }
+    }
+    // 1: RED_SCREEN
+    if (const auto* rule = valid_rule(1)) {
+        const int32_t denom = std::min(g, b);
+        if (denom > 0 && rule->color_scale_max > r && rule->grey_scale_delta_threshold > diff_gb &&
+            in_range(static_cast<double>(r) / denom, rule->color_scale_ratio_min,
+                     rule->color_scale_ratio_max) &&
+            in_range(leak_ratio, rule->leak_ratio_min, rule->leak_ratio_max)) {
+            return true;
+        }
+    }
+    // 2: GREEN_SCREEN
+    if (const auto* rule = valid_rule(2)) {
+        const int32_t denom = std::min(r, b);
+        if (denom > 0 && rule->color_scale_max > g && rule->grey_scale_delta_threshold > diff_rb &&
+            in_range(static_cast<double>(g) / denom, rule->color_scale_ratio_min,
+                     rule->color_scale_ratio_max) &&
+            in_range(leak_ratio, rule->leak_ratio_min, rule->leak_ratio_max)) {
+            return true;
+        }
+    }
+    // 3: BLUE_SCREEN
+    if (const auto* rule = valid_rule(3)) {
+        const int32_t denom = std::min(r, g);
+        if (denom > 0 && rule->color_scale_max > b && rule->grey_scale_delta_threshold > diff_rg &&
+            in_range(static_cast<double>(b) / denom, rule->color_scale_ratio_min,
+                     rule->color_scale_ratio_max) &&
+            in_range(leak_ratio, rule->leak_ratio_min, rule->leak_ratio_max)) {
+            return true;
+        }
+    }
+    // 4: YELLOW_SCREEN
+    if (const auto* rule = valid_rule(4)) {
+        if (b > 0 && rule->grey_scale_delta_threshold > diff_rg &&
+            in_range(static_cast<double>(std::min(r, g)) / b, rule->color_scale_ratio_min,
+                     rule->color_scale_ratio_max) &&
+            in_range(leak_ratio, rule->leak_ratio_min, rule->leak_ratio_max)) {
+            return true;
+        }
+    }
+    // 5: PURPLE_SCREEN
+    if (const auto* rule = valid_rule(5)) {
+        if (g > 0 && rule->grey_scale_delta_threshold > diff_rb &&
+            in_range(static_cast<double>(std::min(r, b)) / g, rule->color_scale_ratio_min,
+                     rule->color_scale_ratio_max) &&
+            in_range(leak_ratio, rule->leak_ratio_min, rule->leak_ratio_max)) {
+            return true;
+        }
+    }
+    // 6: CYAN_SCREEN
+    if (const auto* rule = valid_rule(6)) {
+        if (r > 0 && rule->grey_scale_delta_threshold > diff_gb &&
+            in_range(static_cast<double>(std::max(g, b)) / r, rule->color_scale_ratio_min,
+                     rule->color_scale_ratio_max) &&
+            in_range(leak_ratio, rule->leak_ratio_min, rule->leak_ratio_max)) {
+            return true;
+        }
+    }
+    // 8: LOW_COLOR_SCALE (thresholds stored in color_scale_max / grey_scale_delta / ratio_min)
+    if (const auto* rule = valid_rule(8)) {
+        if (rule->color_scale_max > r && rule->grey_scale_delta_threshold > g &&
+            rule->color_scale_ratio_min > b &&
+            in_range(leak_ratio, rule->leak_ratio_min, rule->leak_ratio_max)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::optional<double> EvaluateFrontCct(const FusionConfig& config, const Channels& compensated,
+                                       const Channels& raw_channels,
+                                       const Channels& max_white_channels, double lux,
+                                       int32_t brightness, int coeff_level, int segment_index,
+                                       const CwbSample& sample) {
+    if (!config.cct_supported || !std::isfinite(lux) || lux < config.cct_low_lux_limit) {
+        return std::nullopt;
+    }
+    const double ir_ratio = IrRatio(config, compensated);
+    if (lux > config.cct_high_lux_limit) {
+        return CalculateCct(config, compensated, ir_ratio, brightness, coeff_level, segment_index);
+    }
+    if (lux <= 0.0) {
+        return std::nullopt;
+    }
+    const auto raw_lux = CalculateLux(config, raw_channels, brightness, false);
+    const auto max_comp_lux = CalculateLux(config, max_white_channels, brightness, false);
+    if (!raw_lux.has_value() || !max_comp_lux.has_value()) {
+        return std::nullopt;
+    }
+    const double leak_ratio = (*raw_lux - lux) / lux;
+    const double max_leak_ratio = *max_comp_lux / lux;
+    if (!CheckPureColorReliability(config, lux, max_leak_ratio, leak_ratio, sample.r, sample.g,
+                                   sample.b)) {
+        return std::nullopt;
+    }
+    return CalculateCct(config, compensated, ir_ratio, brightness, coeff_level, segment_index);
+}
+
 LeakageModel LeakageTerms(double linearity, double r, double g, double b) {
     const double l2 = linearity * linearity;
     const double r2 = r * r;
@@ -231,10 +469,10 @@ RatioModel RatioTerms(double r, double g, double b) {
     return terms;
 }
 
-std::optional<double> CalculateCorrectedLux(const FusionConfig& config,
-                                            const std::vector<Channels>& calibration,
-                                            const PendingEvent& pending_event,
-                                            const CwbSample& sample) {
+std::optional<LuxCctResult> CalculateCorrectedLux(const FusionConfig& config,
+                                                 const std::vector<Channels>& calibration,
+                                                 const PendingEvent& pending_event,
+                                                 const CwbSample& sample) {
     const Channels& raw_channels = pending_event.raw_channels;
     const int32_t brightness = pending_event.brightness;
     const int level = FindRange(config.linearity_brightness, brightness);
@@ -257,7 +495,18 @@ std::optional<double> CalculateCorrectedLux(const FusionConfig& config,
         const double leakage = std::max(parameter * ratio * calibration[level][channel], 0.0);
         compensated[channel] = std::max(raw_channels[channel] - leakage, 0.0);
     }
-    return CalculateLux(config, compensated, brightness, false);
+    const auto lux = CalculateLux(config, compensated, brightness, false);
+    if (!lux.has_value()) {
+        return std::nullopt;
+    }
+    Channels max_white = Channels::Zero();
+    if (level < static_cast<int>(config.leakage_golden.size())) {
+        max_white = config.leakage_golden[level].cwiseProduct(calibration[level]);
+    }
+    const int coeff_level = FindUpperRange(config.ir_brightness, brightness);
+    const auto cct = EvaluateFrontCct(config, compensated, raw_channels, max_white, *lux,
+                                      brightness, coeff_level, coeff_level, sample);
+    return LuxCctResult{*lux, cct};
 }
 
 Channels CalculateViewLinearity(const FusionConfig& config, int32_t brightness, bool dc_mode) {
@@ -279,9 +528,10 @@ Channels CalculateViewLinearity(const FusionConfig& config, int32_t brightness, 
     return linearity;
 }
 
-std::optional<double> CalculateViewLux(const FusionConfig& config,
-                                       const std::vector<ViewCalibration>& calibration,
-                                       const PendingEvent& pending_event, const CwbSample& sample) {
+std::optional<LuxCctResult> CalculateViewLux(const FusionConfig& config,
+                                            const std::vector<ViewCalibration>& calibration,
+                                            const PendingEvent& pending_event,
+                                            const CwbSample& sample) {
     const int32_t brightness = pending_event.brightness;
     const int segment_index = FindViewSegment(config, brightness);
     if (segment_index >= calibration.size()) {
@@ -292,6 +542,7 @@ std::optional<double> CalculateViewLux(const FusionConfig& config,
     const Channels linearity = CalculateViewLinearity(config, brightness, pending_event.dc_mode);
 
     Channels compensated;
+    Channels max_white;
     for (int channel = 0; channel < kChannelCount; ++channel) {
         // R, G and B views add their leakage; the white view, driven by the
         // channel's grey level, removes the overlap between them.
@@ -305,8 +556,17 @@ std::optional<double> CalculateViewLux(const FusionConfig& config,
         }
         leakage = std::max(leakage * linearity[channel], 0.0);
         compensated[channel] = std::max(pending_event.raw_channels[channel] - leakage, 0.0);
+        max_white[channel] =
+                std::max(segment.golden[channel][kChannelCount - 1] * linearity[channel], 0.0);
     }
-    return CalculateLux(config, compensated, brightness, false);
+    const auto lux = CalculateLux(config, compensated, brightness, false);
+    if (!lux.has_value()) {
+        return std::nullopt;
+    }
+    const int coeff_level = FindViewRange(segment.ir_brightness, brightness, true);
+    const auto cct = EvaluateFrontCct(config, compensated, pending_event.raw_channels, max_white,
+                                      *lux, brightness, coeff_level, segment_index, sample);
+    return LuxCctResult{*lux, cct};
 }
 
 std::optional<CwbSample> SelectScreenSample(std::chrono::nanoseconds event_time,
@@ -340,14 +600,18 @@ struct FusionLightProcessor::SharedState {
         return true;
     }
 
-    void enqueueDeliveryLocked(Event event) { delivery.push_back(std::move(event)); }
+    void enqueueDeliveryLocked(Event event,
+                               std::optional<FrontCctSample> cct_sample = std::nullopt) {
+        delivery.push_back(DeliveryItem{std::move(event), std::move(cct_sample)});
+    }
 
     void finishWaitingLocked() {
         if (!waiting_for_sample.has_value()) {
             return;
         }
         if (cwb_failed) {
-            enqueueDeliveryLocked(std::move(waiting_for_sample->event));
+            enqueueDeliveryLocked(std::move(waiting_for_sample->event),
+                                  std::move(waiting_for_sample->cct_sample));
         }
         waiting_for_sample.reset();
     }
@@ -365,16 +629,23 @@ struct FusionLightProcessor::SharedState {
     }
 
     void calibrateWithSampleLocked(PendingEvent& pending_event, const CwbSample& sample) {
-        const auto lux =
+        const auto result =
                 config.screenshot_v2_1_supported
                         ? CalculateCorrectedLux(config, calibration, pending_event, sample)
                         : CalculateViewLux(config, view_calibration, pending_event, sample);
-        if (lux.has_value()) {
-            pending_event.event.u.scalar = *lux;
+        if (result.has_value()) {
+            pending_event.event.u.scalar = result->lux;
+            pending_event.cct_sample = FrontCctSample{
+                    .timestamp_ns = pending_event.event.timestamp,
+                    .lux = static_cast<float>(result->lux),
+                    .cct = result->cct.has_value() ? static_cast<float>(*result->cct) : -1.0f,
+                    .cct_valid = result->cct.has_value(),
+            };
         } else {
             LOG(WARNING) << "FusionLight RAW ts_ns=" << pending_event.event.timestamp
                          << " brightness=" << pending_event.brightness
                          << " reason=invalid_calibration lux=" << pending_event.event.u.scalar;
+            pending_event.cct_sample.reset();
         }
     }
 
@@ -397,7 +668,8 @@ struct FusionLightProcessor::SharedState {
             return;
         }
         if (updateCalibrationLocked(*waiting_for_sample)) {
-            enqueueDeliveryLocked(std::move(waiting_for_sample->event));
+            enqueueDeliveryLocked(std::move(waiting_for_sample->event),
+                                  std::move(waiting_for_sample->cct_sample));
             waiting_for_sample.reset();
             return;
         }
@@ -407,7 +679,8 @@ struct FusionLightProcessor::SharedState {
         if (sample.frame_end >= event_time &&
             sample.frame_end - event_time <= config.cwb.screenshot_period * kSampleGracePeriods) {
             calibrateWithSampleLocked(*waiting_for_sample, sample);
-            enqueueDeliveryLocked(std::move(waiting_for_sample->event));
+            enqueueDeliveryLocked(std::move(waiting_for_sample->event),
+                                  std::move(waiting_for_sample->cct_sample));
             waiting_for_sample.reset();
             return;
         }
@@ -416,31 +689,37 @@ struct FusionLightProcessor::SharedState {
 
     void dispatch() {
         for (;;) {
-            Event event;
+            DeliveryItem item;
             EmitCallback callback;
+            CctCallback cct_cb;
             {
                 std::lock_guard lock(mutex);
                 if (delivery.empty()) {
                     dispatching = false;
                     return;
                 }
-                event = std::move(delivery.front());
+                item = std::move(delivery.front());
                 delivery.pop_front();
                 callback = emit;
+                cct_cb = cct_callback;
             }
             if (callback) {
-                callback(std::move(event));
+                callback(std::move(item.event));
+            }
+            if (cct_cb && item.cct_sample.has_value()) {
+                cct_cb(*item.cct_sample);
             }
         }
     }
 
     std::mutex mutex;
     EmitCallback emit;
+    CctCallback cct_callback;
     FusionConfig config;
     std::vector<Channels> calibration;
     std::vector<ViewCalibration> view_calibration;
     std::optional<PendingEvent> waiting_for_sample;
-    std::deque<Event> delivery;
+    std::deque<DeliveryItem> delivery;
     std::deque<CwbSample> screen_samples;
     std::chrono::nanoseconds minimum_frame_start{0};
     int32_t brightness = -1;
@@ -526,7 +805,17 @@ void FusionLightProcessor::setEnabled(bool enabled) {
     }
 }
 
-void FusionLightProcessor::enqueueReady(Event event) {
+void FusionLightProcessor::setCctCallback(CctCallback cct_callback) {
+    std::lock_guard lock(state_->mutex);
+    state_->cct_callback = std::move(cct_callback);
+}
+
+bool FusionLightProcessor::hasCctSupport() const {
+    std::lock_guard lock(state_->mutex);
+    return state_->available && state_->config.cct_supported;
+}
+
+void FusionLightProcessor::enqueueReady(Event event, std::optional<FrontCctSample> cct_sample) {
     bool should_dispatch = false;
     {
         std::lock_guard lock(state_->mutex);
@@ -534,7 +823,7 @@ void FusionLightProcessor::enqueueReady(Event event) {
             return;
         }
         state_->finishWaitingLocked();
-        state_->enqueueDeliveryLocked(std::move(event));
+        state_->enqueueDeliveryLocked(std::move(event), std::move(cct_sample));
         should_dispatch = state_->startDispatchLocked();
     }
     if (should_dispatch) {
@@ -557,8 +846,21 @@ void FusionLightProcessor::processScreenOff(Event event, const Channels& raw_cha
             if (lux.has_value()) {
                 event.u.scalar = *lux;
             }
+            std::optional<FrontCctSample> cct_sample;
+            if (state_->config.cct_supported && lux.has_value() &&
+                *lux >= state_->config.cct_low_lux_limit) {
+                const double ir_ratio = IrRatio(state_->config, raw_channels);
+                const auto cct =
+                        CalculateCct(state_->config, raw_channels, ir_ratio, brightness, 0, 0);
+                cct_sample = FrontCctSample{
+                        .timestamp_ns = event.timestamp,
+                        .lux = static_cast<float>(*lux),
+                        .cct = cct.has_value() ? static_cast<float>(*cct) : -1.0f,
+                        .cct_valid = cct.has_value(),
+                };
+            }
             state_->waiting_for_sample.reset();
-            state_->enqueueDeliveryLocked(std::move(event));
+            state_->enqueueDeliveryLocked(std::move(event), std::move(cct_sample));
             should_dispatch = state_->startDispatchLocked();
             state_->screen_samples.clear();
             state_->minimum_frame_start = 0ns;
@@ -583,13 +885,23 @@ void FusionLightProcessor::process(const Event& event, int32_t fusion_light_hand
             return;
         }
     }
-    int32_t brightness = event.u.data[3];
+    const double raw_brightness = event.u.data[3];
+    if (!std::isfinite(raw_brightness)) {
+        enqueueReady(std::move(fusion_light_event));
+        return;
+    }
+    int32_t brightness = static_cast<int32_t>(
+            std::clamp(raw_brightness, 0.0,
+                       static_cast<double>(std::numeric_limits<int32_t>::max())));
     // Stock treats brightness below 2 as screen off.
     if (brightness < 2) {
         brightness = 0;
     }
     // Bit 1 of the event flags reports DC dimming.
-    const bool dc_mode = static_cast<int32_t>(event.u.data[2]) & 0x2;
+    const double raw_flags = event.u.data[2];
+    const bool dc_mode =
+            std::isfinite(raw_flags) &&
+            (static_cast<uint32_t>(std::clamp(raw_flags, 0.0, 65535.0)) & 0x2u) != 0u;
 
     bool available;
     bool screen_capture = false;
@@ -655,11 +967,13 @@ void FusionLightProcessor::process(const Event& event, int32_t fusion_light_hand
         }
         state_->finishWaitingLocked();
         PendingEvent pending_event{std::move(fusion_light_event), raw_channels, brightness,
-                                   dc_mode};
+                                   dc_mode, std::nullopt};
         if (state_->updateCalibrationLocked(pending_event)) {
-            state_->enqueueDeliveryLocked(std::move(pending_event.event));
+            state_->enqueueDeliveryLocked(std::move(pending_event.event),
+                                          std::move(pending_event.cct_sample));
         } else if (state_->cwb_failed) {
-            state_->enqueueDeliveryLocked(std::move(pending_event.event));
+            state_->enqueueDeliveryLocked(std::move(pending_event.event),
+                                          std::move(pending_event.cct_sample));
         } else {
             state_->waiting_for_sample = std::move(pending_event);
         }
@@ -720,6 +1034,7 @@ FusionLightProcessor::~FusionLightProcessor() {
     setEnabled(false);
     std::lock_guard lock(state_->mutex);
     state_->emit = nullptr;
+    state_->cct_callback = nullptr;
 }
 
 }  // namespace fusionlight

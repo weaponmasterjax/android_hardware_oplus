@@ -5,7 +5,11 @@
 
 #include "FusionLightUtils.h"
 
+#include <algorithm>
+#include <cmath>
 #include <fstream>
+#include <sstream>
+#include <unistd.h>
 
 #include <aidl/vendor/oplus/hardware/displaypanelfeature/IDisplayPanelFeature.h>
 #include <aidl/vendor/oplus/hardware/oplusSensor/ISensorFeature.h>
@@ -135,6 +139,238 @@ bool ParseLuxCoefficients(const Json::Value& array, std::vector<Channels>& coeff
         seen[level] = true;
     }
     return std::all_of(seen.begin(), seen.end(), [](bool value) { return value; });
+}
+
+bool ParseCctCoefficients(const Json::Value& array, std::vector<CctMatrix>& matrices) {
+    if (!array.isArray() || array.empty()) {
+        return false;
+    }
+
+    int32_t max_level = -1;
+    for (const auto& item : array) {
+        int32_t level;
+        int32_t component;
+        if (!ReadRequiredInt(item, "Level", level) || level < 0 ||
+            !ReadRequiredInt(item, "Component", component) || component < 0 || component >= 3) {
+            return false;
+        }
+        max_level = std::max(max_level, level);
+    }
+    if (max_level < 0 || static_cast<size_t>(max_level) >= array.size() / 3) {
+        return false;
+    }
+
+    constexpr const char* kNames[] = {"ChannelR", "ChannelG", "ChannelB", "ChannelC"};
+    matrices.assign(static_cast<size_t>(max_level) + 1, CctMatrix::Zero());
+    std::vector<std::array<bool, 3>> seen(matrices.size());
+    for (const auto& item : array) {
+        int32_t level;
+        int32_t component;
+        if (!ReadRequiredInt(item, "Level", level) ||
+            !ReadRequiredInt(item, "Component", component) || seen[level][component]) {
+            return false;
+        }
+        for (int channel = 0; channel < kChannelCount; ++channel) {
+            if (!ReadNumber(item[kNames[channel]], matrices[level](component, channel))) {
+                return false;
+            }
+        }
+        seen[level][component] = true;
+    }
+    for (const auto& level_seen : seen) {
+        if (!std::all_of(level_seen.begin(), level_seen.end(), [](bool value) { return value; })) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ParseCctSegmentRanges(const Json::Value& array, std::vector<CctSegmentRange>& ranges) {
+    if (!array.isArray() || array.empty()) {
+        return false;
+    }
+
+    int32_t max_level = -1;
+    for (const auto& item : array) {
+        int32_t level;
+        if (!ReadRequiredInt(item, "Level", level) || level < 0) {
+            return false;
+        }
+        max_level = std::max(max_level, level);
+    }
+
+    if (max_level < 0 || static_cast<size_t>(max_level) >= array.size()) {
+        return false;
+    }
+
+    ranges.assign(static_cast<size_t>(max_level) + 1, {});
+    std::vector<bool> seen(ranges.size());
+    for (const auto& item : array) {
+        int32_t level;
+        CctSegmentRange range;
+        if (!ReadRequiredInt(item, "Level", level) || seen[level] ||
+            !ReadNumber(item["LuxMin"], range.lux_min) ||
+            !ReadNumber(item["LuxMax"], range.lux_max) || range.lux_min < 0.0 ||
+            range.lux_max < range.lux_min ||
+            !ReadNumber(item["CCTMaxLeakRatioThreshold"], range.max_leak_ratio_threshold) ||
+            !ReadNumber(item["CCTLeakRatioThreshold"], range.leak_ratio_threshold) ||
+            range.max_leak_ratio_threshold < 0.0 || range.leak_ratio_threshold < 0.0) {
+            return false;
+        }
+        ranges[level] = range;
+        seen[level] = true;
+    }
+    return std::all_of(seen.begin(), seen.end(), [](bool value) { return value; });
+}
+
+bool ParseCctPureColorRules(const Json::Value& array, std::vector<CctPureColorRule>& rules) {
+    if (!array.isArray() || array.empty()) {
+        return false;
+    }
+
+    int32_t max_id = -1;
+    for (const auto& item : array) {
+        int32_t id;
+        if (!ReadRequiredInt(item, "PureColorId", id) || id < 0) {
+            return false;
+        }
+        max_id = std::max(max_id, id);
+    }
+    if (max_id < 0 || max_id > 32) {
+        return false;
+    }
+
+    rules.assign(max_id + 1, {});
+    std::vector<bool> seen(rules.size());
+    for (const auto& item : array) {
+        int32_t id;
+        if (!ReadRequiredInt(item, "PureColorId", id) || seen[id]) {
+            return false;
+        }
+        CctPureColorRule rule;
+        rule.id = id;
+        // SPECIAL_PICTURE uses a different schema; ignore entries missing standard keys.
+        if (item.isMember("ColorScaleMax") && item.isMember("GreyScaleDeltaThreshold") &&
+            item.isMember("ColorScaleRatioMin") && item.isMember("ColorScaleRatioMax") &&
+            item.isMember("LeakRatioMin") && item.isMember("LeakRatioMax")) {
+            if (!ReadNumber(item["ColorScaleMax"], rule.color_scale_max) ||
+                !ReadNumber(item["GreyScaleDeltaThreshold"], rule.grey_scale_delta_threshold) ||
+                !ReadNumber(item["ColorScaleRatioMin"], rule.color_scale_ratio_min) ||
+                !ReadNumber(item["ColorScaleRatioMax"], rule.color_scale_ratio_max) ||
+                !ReadNumber(item["LeakRatioMin"], rule.leak_ratio_min) ||
+                !ReadNumber(item["LeakRatioMax"], rule.leak_ratio_max)) {
+                return false;
+            }
+            rules[id] = rule;
+        }
+        seen[id] = true;
+    }
+    return true;
+}
+
+bool ParseCctSegmentPureColorRules(const Json::Value& array,
+                                   std::vector<std::vector<CctPureColorRule>>& segment_rules) {
+    if (!array.isArray() || array.empty()) {
+        return false;
+    }
+
+    int32_t max_level = -1;
+    for (const auto& item : array) {
+        int32_t level;
+        if (!ReadRequiredInt(item, "Level", level) || level < 0) {
+            return false;
+        }
+        max_level = std::max(max_level, level);
+    }
+
+    if (max_level < 0 || static_cast<size_t>(max_level) >= array.size()) {
+        return false;
+    }
+
+    segment_rules.assign(static_cast<size_t>(max_level) + 1, {});
+    std::vector<bool> seen(segment_rules.size());
+    for (const auto& item : array) {
+        int32_t level;
+        if (!ReadRequiredInt(item, "Level", level) || seen[level] ||
+            !ParseCctPureColorRules(item["CCTPureColorParameter"], segment_rules[level])) {
+            return false;
+        }
+        seen[level] = true;
+    }
+    return std::all_of(seen.begin(), seen.end(), [](bool value) { return value; });
+}
+
+void ParseOptionalCctConfig(const Json::Value& root, FusionConfig& config) {
+    double value;
+    if (root.isMember("CCTLowLuxLimit") && ReadNumber(root["CCTLowLuxLimit"], value) &&
+        value >= 0.0) {
+        config.cct_low_lux_limit = value;
+    }
+    if (root.isMember("CCTHighLuxLimit") && ReadNumber(root["CCTHighLuxLimit"], value) &&
+        value >= 0.0) {
+        config.cct_high_lux_limit = value;
+    }
+    if (root.isMember("CCTMaxLeakRatioThreshold") &&
+        ReadNumber(root["CCTMaxLeakRatioThreshold"], value) && value >= 0.0) {
+        config.cct_max_leak_ratio_threshold = value;
+    }
+    if (root.isMember("CCTLeakRatioThreshold") &&
+        ReadNumber(root["CCTLeakRatioThreshold"], value) && value >= 0.0) {
+        config.cct_leak_ratio_threshold = value;
+    }
+    if (config.cct_high_lux_limit < config.cct_low_lux_limit) {
+        config.cct_low_lux_limit = 30.0;
+        config.cct_high_lux_limit = 700.0;
+    }
+
+    if (root.isMember("CCTSegmentRange") &&
+        !ParseCctSegmentRanges(root["CCTSegmentRange"], config.cct_segment_ranges)) {
+        LOG(WARNING) << "Invalid CCTSegmentRange; ignoring CCT segment ranges";
+        config.cct_segment_ranges.clear();
+    }
+    if (root.isMember("CCTPureColorParameter") &&
+        !ParseCctPureColorRules(root["CCTPureColorParameter"], config.cct_pure_color_rules)) {
+        LOG(WARNING) << "Invalid CCTPureColorParameter; ignoring top-level pure color rules";
+        config.cct_pure_color_rules.clear();
+    }
+    if (root.isMember("CCTSegmentPureColorParameter") &&
+        !ParseCctSegmentPureColorRules(root["CCTSegmentPureColorParameter"],
+                                       config.cct_segment_pure_color_rules)) {
+        LOG(WARNING) << "Invalid CCTSegmentPureColorParameter; ignoring segment pure color rules";
+        config.cct_segment_pure_color_rules.clear();
+    }
+
+    if (config.screenshot_v2_1_supported) {
+        constexpr std::array<const char*, kIrBandCount> kV21CctTables = {
+                "CCTCoeffLIR_V2_1", "CCTCoeffHIR_V2_1", "CCTCoeffSuperHIR_V2_1"};
+        bool ok = ParseCctCoefficients(root[kV21CctTables[0]], config.cct_coefficients_v2_1[0]) &&
+                  ParseCctCoefficients(root[kV21CctTables[1]], config.cct_coefficients_v2_1[1]);
+        if (ok && root.isMember(kV21CctTables[2]) && !root[kV21CctTables[2]].isNull()) {
+            if (!ParseCctCoefficients(root[kV21CctTables[2]], config.cct_coefficients_v2_1[2])) {
+                config.cct_coefficients_v2_1[2].clear();
+            }
+        }
+        if (ok && (config.cct_coefficients_v2_1[0].size() < config.ir_brightness.size() ||
+                   config.cct_coefficients_v2_1[1].size() < config.ir_brightness.size())) {
+            LOG(WARNING) << "V2.1 CCT coefficient table smaller than IRBrightness_V2_1; disabling CCT";
+            ok = false;
+        }
+        config.cct_supported = ok;
+    } else {
+        bool ok = !config.segments.empty();
+        for (const auto& segment : config.segments) {
+            if (segment.cct_coefficients[0].empty() || segment.cct_coefficients[1].empty()) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok && (config.cct_coefficients_v2_1[0].size() < config.ir_brightness.size() ||
+                   config.cct_coefficients_v2_1[1].size() < config.ir_brightness.size())) {
+            LOG(WARNING) << "V2.1 CCT coefficient table smaller than IRBrightness_V2_1; disabling CCT";
+            ok = false;
+        }
+        config.cct_supported = ok;
+    }
 }
 
 template <typename Model>
@@ -369,6 +605,15 @@ bool ParseViewSegment(const Json::Value& root, const std::string& prefix, ViewSe
             return false;
         }
     }
+    constexpr std::array<const char*, 2> kCctTables = {"CCTCoeffLIR", "CCTCoeffHIR"};
+    for (int band = 0; band < 2; ++band) {
+        const auto& cct_node = root[prefix + kCctTables[band]];
+        if (!cct_node.isNull() &&
+            !ParseCctCoefficients(cct_node, segment.cct_coefficients[band])) {
+            LOG(WARNING) << "Invalid optional CCT table " << (prefix + kCctTables[band]);
+            segment.cct_coefficients[band].clear();
+        }
+    }
     return true;
 }
 
@@ -563,6 +808,7 @@ bool ParseConfig(std::istream& stream, FusionConfig& config, std::string& error)
             return false;
         }
     }
+    ParseOptionalCctConfig(root, config);
     return true;
 }
 
